@@ -1,0 +1,310 @@
+# ==================================================
+# Freqtrade因子库数据生成配置 - TURBO优化版
+# ==================================================
+# 极致性能优化，充分利用M4 Pro Max硬件
+#
+# 性能目标：
+#   - 耗时：5-10分钟（vs 标准模式15-20分钟）
+#   - CPU利用率：90%+（10核心满载）
+#   - 内存峰值：60-70GB
+#   - 吞吐量：500-1000样本/秒
+#
+# Author: HazeTrade Team
+# Date: 2026-01-18
+# Version: Turbo 1.0
+# ==================================================
+
+# ==================================================
+# 币种配置
+# ==================================================
+pairs:
+  - 'BTC/USDT:USDT'
+  - 'ETH/USDT:USDT'
+  - 'SOL/USDT:USDT'
+
+# 币种ID映射（用于特征向量）
+coin_ids:
+  'BTC/USDT:USDT': 0
+  'ETH/USDT:USDT': 1
+  'SOL/USDT:USDT': 2
+
+# ==================================================
+# 时间框架配置（与pySFG一致）
+# ==================================================
+timeframes:
+  - '1m'
+  - '3m'
+  - '5m'
+  - '15m'
+  - '30m'
+  - '1h'
+  - '2h'
+  - '4h'
+  - '6h'
+  - '12h'
+  - '1d'
+  - '3d'
+
+# 基准时间框架（用于时间对齐）
+base_timeframe: '5m'
+
+# ==================================================
+# 因子选择配置
+# ==================================================
+# 全部启用42个因子（完整590维特征）
+
+factors:
+  # 趋势类因子（10个，输出11维）
+  trend:
+    enabled: true
+    indicators:
+      - sma      # Simple Moving Average
+      - ema      # Exponential Moving Average
+      - wma      # Weighted Moving Average
+      - dema     # Double Exponential Moving Average
+      - tema     # Triple Exponential Moving Average
+      - kama     # Kaufman Adaptive Moving Average
+      - mama     # MESA Adaptive Moving Average (2输出)
+      - sar      # Parabolic SAR
+      - adx      # Average Directional Movement Index
+      - adxr     # ADX Rating
+
+  # 动量类因子（10个，输出14维）
+  momentum:
+    enabled: true
+    indicators:
+      - rsi      # Relative Strength Index
+      - mfi      # Money Flow Index
+      - roc      # Rate of Change
+      - rocp     # Rate of Change Percentage
+      - mom      # Momentum
+      - macd     # Moving Average Convergence Divergence (3输出)
+      - stoch    # Stochastic Oscillator (2输出)
+      - stochf   # Stochastic Fast (2输出)
+      - cci      # Commodity Channel Index
+      - willr    # Williams %R
+
+  # 波动类因子（8个，输出10维）
+  volatility:
+    enabled: true
+    indicators:
+      - atr      # Average True Range
+      - natr     # Normalized ATR
+      - trange   # True Range
+      - bbands   # Bollinger Bands (3输出)
+      - stddev   # Standard Deviation
+      - var      # Variance
+      - avgprice # Average Price
+      - medprice # Median Price
+
+  # 成交量类因子（8个，输出8维）
+  volume:
+    enabled: true
+    indicators:
+      - obv      # On Balance Volume
+      - ad       # Chaikin A/D Line
+      - adosc    # Chaikin A/D Oscillator
+      - cmf      # Chaikin Money Flow (自定义)
+      - vwap     # Volume Weighted Average Price (自定义)
+      - pvol     # Price × Volume (自定义)
+      - vroc     # Volume Rate of Change (自定义)
+      - vstd     # Volume Standard Deviation (自定义)
+
+  # 形态识别因子（6个，输出6维）
+  pattern:
+    enabled: true
+    indicators:
+      - cdl_hammer          # Hammer Pattern
+      - cdl_engulfing       # Engulfing Pattern
+      - cdl_doji            # Doji Pattern
+      - cdl_morningstar     # Morning Star Pattern
+      - cdl_3whitesoldiers  # Three White Soldiers
+      - cdl_3blackcrows     # Three Black Crows
+
+# ==================================================
+# 数据处理配置
+# ==================================================
+data:
+  # Freqtrade数据目录(MultiTimeframeDataLoader会自动查找/futures子目录)
+  datadir: 'user_data/data/binance'
+
+  # 数据质量控制（2026-01-18新增）
+  quality_control:
+    # 样本级NaN检查（单个样本的NaN比例阈值）
+    sample_nan_threshold: 0.05  # 5%（原50%过高）
+    # 单列NaN检查
+    per_column_nan_threshold: 0.10  # 10%
+    # 最大连续NaN数
+    max_consecutive_nan: 20
+    # Inf值处理策略
+    inf_handling: 'smart'  # 'smart'（分位数替代）或 'fixed'（固定值）
+    # 标签分布平衡阈值
+    label_balance_threshold: 0.6  # 最大类别占比
+
+  # 数据加载配置
+  date_range:
+    start: null  # null表示从最早数据开始
+    end: null    # null表示到最新数据
+
+  # 最大样本数（null表示不限制）
+  max_samples: null
+
+  # 时间对齐方式
+  alignment:
+    method: 'forward_fill'  # 前向填充
+    tolerance: '1min'       # 对齐容差
+
+  # 特征标准化
+  normalization:
+    enabled: true
+    method: 'minmax'        # MinMaxScaler
+    feature_range: [0, 1]   # 标准化范围
+    per_coin: true          # 每个币种独立标准化
+
+  # 标签计算
+  labels:
+    # 方向分类阈值（百分比）
+    direction_threshold: 0.005  # 0.5%
+    # 分类映射：
+    #   return > threshold  -> 1 (UP)
+    #   return < -threshold -> -1 (DOWN)
+    #   otherwise           -> 0 (NEUTRAL)
+
+    # 是否包含回报值
+    include_return: true
+
+# ==================================================
+# 性能配置 - TURBO优化
+# ==================================================
+performance:
+  # 并行进程数（3个币种 × 3核心/进程 = 9核心）
+  num_processes: 3
+
+  # ⚡ Turbo优化：大批次处理（10000 -> 50000）
+  batch_size: 50000
+
+  # 是否启用Numba JIT加速
+  use_numba: true
+
+  # 内存优化 - TURBO模式
+  memory:
+    # 及时释放中间结果
+    gc_enabled: true
+    # ⚡ Turbo优化：激进GC（4 -> 1）
+    gc_interval: 1
+
+  # 多进程文件写入策略 - TURBO模式
+  multiprocess_write:
+    # 策略: 'sequential' (顺序写入) 或 'queue' (队列写入)
+    strategy: 'queue'
+    # ⚡ Turbo优化：大队列（100 -> 500）
+    queue_size: 500
+    # 专用写入进程数
+    writer_processes: 1
+
+  # 进度条配置
+  progress_bar:
+    enabled: true
+    # 进度条类型: 'tqdm' 或 'rich'
+    backend: 'tqdm'
+    # 显示详细信息
+    verbose: true
+
+  # ⚡ TURBO模式专属配置
+  turbo:
+    enabled: true
+    # 使用orjson序列化（2-3倍加速）
+    use_orjson: true
+    # 向量化特征构建
+    vectorize_features: true
+    # 激进GC策略
+    aggressive_gc: true
+    # 目标CPU核心数
+    cpu_cores: 10
+
+# ==================================================
+# 输出配置
+# ==================================================
+output:
+  # JSONL输出路径
+  jsonl_path: 'data/jsonl/freqtrade_training_turbo.jsonl'
+
+  # 是否保存中间结果（调试用）
+  save_intermediate: false
+
+  # 中间结果保存路径
+  intermediate_dir: 'data/intermediate/freqtrade_turbo'
+
+  # 是否压缩输出
+  compress: false
+  # 压缩格式: 'gzip' 或 'bz2'
+  compress_format: 'gzip'
+
+  # 输出验证
+  validation:
+    enabled: true
+    # 验证特征维度
+    check_dimensions: true
+    expected_dimensions: 590
+    # 验证NaN比例
+    check_nan_ratio: true
+    max_nan_ratio: 0.01  # 最大1% NaN
+    # 验证标签分布
+    check_label_distribution: true
+
+# ==================================================
+# 日志配置
+# ==================================================
+logging:
+  # 日志级别: DEBUG, INFO, WARNING, ERROR
+  level: 'INFO'
+
+  # 日志格式
+  format: '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+
+  # 日志输出
+  console: true
+  file: true
+  file_path: 'logs/freqtrade_generation_turbo.log'
+
+  # 是否显示因子计算详情
+  show_factor_details: false
+
+# ==================================================
+# 调试配置
+# ==================================================
+debug:
+  # 是否启用调试模式
+  enabled: false
+
+  # 调试时使用的样本数（覆盖data.max_samples）
+  debug_samples: 1000
+
+  # 调试时使用的币种（覆盖pairs）
+  debug_pairs:
+    - 'BTC/USDT:USDT'
+
+  # 调试时使用的时间框架（覆盖timeframes）
+  debug_timeframes:
+    - '5m'
+    - '1h'
+    - '1d'
+
+  # 是否保存每个因子的中间结果
+  save_factor_results: false
+
+# ==================================================
+# 实验性功能
+# ==================================================
+experimental:
+  # 增量更新模式（未来功能）
+  incremental_update: false
+
+  # 分布式计算（未来功能）
+  distributed: false
+
+  # 特征选择（未来功能）
+  feature_selection:
+    enabled: false
+    method: 'correlation'  # 'correlation', 'shap', 'pca'
+    target_dimensions: 300

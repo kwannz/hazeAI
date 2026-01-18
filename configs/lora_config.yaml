@@ -1,0 +1,43 @@
+# Lag-Llama LoRA 微调配置
+# 用于 mlx_lm.lora 训练
+
+# 模型路径
+model: "./haze_models/hazeai"
+
+# 训练数据路径
+data: "./data/jsonl"
+
+# 微调类型
+fine-tune-type: "lora"
+
+# LoRA 参数
+lora:
+  rank: 16
+  alpha: 32
+  dropout: 0.1
+  target_modules: ["q_proj", "v_proj"]  # 常见的注意力层
+
+# 优化器
+optimizer: "adamw"
+
+# 训练参数
+batch-size: 4
+iters: 800
+learning-rate: 0.0001  # 1e-4
+max-seq-length: 128
+
+# 验证和保存
+val-batches: 50
+steps-per-report: 10
+steps-per-eval: 100
+save-every: 200
+
+# 梯度
+grad-accumulation-steps: 1
+grad-checkpoint: false
+
+# 输出
+adapter-path: "./adapters/crypto_lagllama_lora"
+
+# 随机种子
+seed: 42

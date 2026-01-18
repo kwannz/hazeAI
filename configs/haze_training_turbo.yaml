@@ -1,0 +1,304 @@
+# HazeTrade 训练配置模板（Turbo优化版）
+# 针对 M4 Pro Max (16核心, 128GB内存) 优化
+# 创建时间：2026-01-18
+
+# ============================================================
+# 训练基础配置
+# ============================================================
+training:
+  # 模型类型选择
+  model_type: 'hazeai_mlx'  # 可选: 'hazeai_mlx', 'chronos_lora', 'multitask_ensemble'
+
+  # 基础训练参数
+  epochs: 100
+  batch_size: 64            # M4 Pro Max: 16 -> 64 (128GB内存充足)
+  learning_rate: 0.001
+
+  # 验证与测试
+  validation_split: 0.2
+  test_split: 0.1
+  shuffle: true
+  seed: 42
+
+  # ============================================================
+  # MLX特定配置（Apple Silicon优化）
+  # ============================================================
+  mlx:
+    device: 'gpu'           # 使用Metal GPU加速
+    precision: 'float32'    # 可选: 'float32', 'float16'
+    enable_metal: true      # 启用Metal性能层
+
+    # 内存优化
+    memory_efficient: true
+    gradient_checkpointing: false  # 大内存环境可以禁用
+
+  # ============================================================
+  # 性能优化配置（核心重点）
+  # ============================================================
+  performance:
+    # CPU并行配置
+    num_workers: 8          # 数据预处理并行度
+    cpu_cores: 16           # 充分利用16核心
+    cpu_cores_per_process: 3  # 每个进程占用核心数
+
+    # 数据加载优化
+    prefetch_batches: 4     # 预加载批次数
+    pin_memory: true        # 锁定内存（统一内存架构）
+    persistent_workers: true  # 保持worker进程
+
+    # 批处理优化
+    accumulation_steps: 1   # 梯度累积步数（大batch可设为1）
+
+    # GC策略
+    aggressive_gc: true     # 启用激进GC
+    gc_interval: 100        # 每N个batch执行GC
+
+    # 序列化加速
+    use_orjson: true        # 使用orjson（2-3倍加速）
+
+  # ============================================================
+  # 日志与监控配置（用户核心需求）
+  # ============================================================
+  logging:
+    # 日志级别
+    level: 'INFO'           # DEBUG, INFO, WARNING, ERROR
+    log_interval: 10        # 每N个batch记录一次
+
+    # Rich Dashboard配置
+    enable_dashboard: true       # 启用Rich进度Dashboard
+    show_metrics_table: true     # 显示训练指标表格
+    show_system_dashboard: true  # 显示系统资源监控
+    show_progress_bars: true     # 显示多层级进度条
+
+    # 详细日志配置
+    show_trends: true           # 显示指标趋势箭头（↑/↓/→）
+    show_eta: true              # 显示剩余时间预估
+    show_throughput: true       # 显示样本处理速度
+
+    # 监控的指标列表
+    tracked_metrics:
+      - 'train_loss'
+      - 'train_acc'
+      - 'val_loss'
+      - 'val_acc'
+      - 'mae'               # 回报预测MAE
+      - 'sharpe_ratio'      # Sharpe比率
+      - 'throughput'        # 样本/秒
+
+    # 日志文件配置
+    log_dir: 'logs/training'
+    save_logs: true
+    log_format: '%(asctime)s | %(levelname)s | %(message)s'
+
+  # ============================================================
+  # Early Stopping配置
+  # ============================================================
+  early_stopping:
+    enabled: true
+    patience: 10            # 容忍N个epoch无改善
+    monitor: 'val_loss'     # 监控指标
+    mode: 'min'             # 'min'或'max'
+    min_delta: 0.001        # 最小改善幅度
+
+  # ============================================================
+  # 模型保存与检查点配置
+  # ============================================================
+  checkpointing:
+    # 保存策略
+    save_best_only: true        # 仅保存最佳模型
+    save_interval: 5            # 每N个epoch保存一次
+    save_last: true             # 同时保存最后一个epoch
+
+    # 保存路径
+    checkpoint_dir: 'models/checkpoints'
+    best_model_path: 'models/best_model.mlx'
+
+    # 版本命名（每周训练）
+    use_date_suffix: true       # 使用日期后缀（如 crypto_lora_20260118）
+    keep_n_checkpoints: 5       # 保留最近N个检查点
+
+  # ============================================================
+  # 数据增强配置（可选）
+  # ============================================================
+  data_augmentation:
+    enabled: false
+    # 时序数据增强策略
+    strategies:
+      - 'time_shift'        # 时间平移
+      - 'scale_noise'       # 尺度噪声
+      - 'magnitude_warp'    # 幅度扭曲
+
+# ============================================================
+# LoRA微调专用配置（仅chronos_lora使用）
+# ============================================================
+lora:
+  rank: 8                   # LoRA秩（推荐4-16）
+  alpha: 16                 # LoRA缩放因子（通常为rank的2倍）
+  dropout: 0.1              # LoRA dropout
+
+  # 目标模块
+  target_modules:
+    - 'q_proj'
+    - 'v_proj'
+    - 'dense'
+
+  # LoRA特定日志
+  show_frozen_params: true  # 显示冻结参数数量
+  show_trainable_params: true  # 显示可训练参数数量
+
+# ============================================================
+# 多任务学习配置（仅multitask_ensemble使用）
+# ============================================================
+multitask:
+  # 任务权重
+  task_weights:
+    direction: 0.6          # 方向分类任务权重
+    return: 0.4             # 回报回归任务权重
+
+  # 多时间框架配置
+  timeframes:
+    - '1m'
+    - '5m'
+    - '15m'
+    - '1h'
+    - '4h'
+    - '1d'
+
+  # Attention权重可视化
+  show_attention_weights: true
+
+# ============================================================
+# 数据配置
+# ============================================================
+data:
+  # 数据路径
+  train_data_path: 'data/train.jsonl'
+  val_data_path: 'data/val.jsonl'
+  test_data_path: 'data/test.jsonl'
+
+  # 交易对
+  pairs:
+    - 'BTC/USDT:USDT'
+    - 'ETH/USDT:USDT'
+    - 'SOL/USDT:USDT'
+
+  # 特征配置
+  features:
+    - 'SuperTrend'
+    - 'FVG_dist'
+    - 'Momentum'
+    - 'imbalance'
+    - 'volume_profile'
+    - 'order_flow'
+
+  # 序列长度
+  sequence_length: 64       # 时序窗口长度
+
+  # 数据预处理
+  normalize: true
+  remove_outliers: true
+  outlier_std: 3.0          # 3-sigma规则
+
+# ============================================================
+# 评估与回测配置
+# ============================================================
+evaluation:
+  # 评估指标
+  metrics:
+    - 'accuracy'            # 方向预测准确率
+    - 'precision'
+    - 'recall'
+    - 'f1_score'
+    - 'mae'                 # 回报预测MAE
+    - 'mse'
+    - 'sharpe_ratio'
+
+  # 回测配置
+  backtest:
+    enabled: true
+    initial_capital: 10000
+    commission: 0.001       # 0.1%手续费
+    slippage: 0.0005        # 0.05%滑点
+
+# ============================================================
+# 系统资源监控配置
+# ============================================================
+system_monitoring:
+  enabled: true
+  monitor_interval: 1.0     # 秒
+
+  # 监控指标
+  track_cpu: true
+  track_memory: true
+  track_gpu: true           # Metal GPU
+  track_disk_io: false      # 通常不需要
+
+  # 资源告警
+  cpu_alert_threshold: 95.0    # CPU使用率告警阈值（%）
+  memory_alert_threshold: 90.0  # 内存使用率告警阈值（%）
+
+# ============================================================
+# 实验跟踪配置（可选）
+# ============================================================
+experiment_tracking:
+  enabled: false
+  backend: 'mlflow'         # 可选: 'mlflow', 'wandb', 'tensorboard'
+
+  # MLflow配置
+  mlflow:
+    tracking_uri: 'http://localhost:5000'
+    experiment_name: 'hazetrade_training'
+
+  # 记录内容
+  log_params: true
+  log_metrics: true
+  log_artifacts: true
+  log_model: true
+
+# ============================================================
+# 版本信息
+# ============================================================
+version:
+  config_version: '1.0.0'
+  created_date: '2026-01-18'
+  last_updated: '2026-01-18'
+  author: 'HazeTrade Team'
+
+  # 硬件环境
+  hardware:
+    cpu: 'M4 Pro Max 16-core'
+    memory: '128GB'
+    gpu: 'Integrated Metal'
+
+  # 软件环境
+  software:
+    python_version: '3.14+'
+    mlx_version: 'latest'
+    framework: 'MLX + mlx-lm'
+
+# ============================================================
+# 注释说明
+# ============================================================
+#
+# 使用方法：
+# 1. 复制此配置文件并根据具体任务修改
+# 2. 在训练脚本中加载配置：
+#    ```python
+#    import yaml
+#    with open('configs/haze_training_turbo.yaml') as f:
+#        config = yaml.safe_load(f)
+#    ```
+# 3. 根据模型类型选择对应配置段
+#
+# 性能调优建议：
+# - 数据生成：cpu_cores=10, batch_size=50000
+# - 模型训练：cpu_cores=16, batch_size=64
+# - 内存充足时增大batch_size可提升训练速度
+# - 启用aggressive_gc避免内存泄漏
+#
+# 日志监控建议：
+# - 开发调试：level='DEBUG', log_interval=1
+# - 生产训练：level='INFO', log_interval=10
+# - 始终启用Dashboard获得最佳可见性
+#
+# ============================================================

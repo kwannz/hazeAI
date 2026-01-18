@@ -1,0 +1,12 @@
+{
+  "type": "hazeai",
+  "name": "hazeai_mlx",
+  "path": "./haze_models/hazeai_mlx",
+  "source": "converted from PyTorch hazeai model",
+  "dtype": "float32",
+  "format": "mlx",
+  "num_layers": 8,
+  "hidden_size": 144,
+  "converted_at": "2026-01-18",
+  "description": "HazeAI MLX time-series model for crypto prediction (converted from PyTorch)"
+}

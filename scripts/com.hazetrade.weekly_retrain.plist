@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+    macOS launchd 定时任务配置文件
+
+    功能：每周日凌晨 2 点自动执行训练脚本
+
+    安装步骤：
+    1. 修改下方路径为实际项目路径
+    2. 复制到用户 LaunchAgents 目录：
+       cp scripts/com.hazetrade.weekly_retrain.plist ~/Library/LaunchAgents/
+    3. 加载定时任务：
+       launchctl load ~/Library/LaunchAgents/com.hazetrade.weekly_retrain.plist
+    4. 验证状态：
+       launchctl list | grep hazetrade
+
+    手动触发测试：
+       launchctl start com.hazetrade.weekly_retrain
+
+    停止定时任务：
+       launchctl unload ~/Library/LaunchAgents/com.hazetrade.weekly_retrain.plist
+
+    Author: Haze Trading System (Phase 5)
+    Date: 2026-01-18
+-->
+<plist version="1.0">
+<dict>
+    <!-- 任务唯一标识符 -->
+    <key>Label</key>
+    <string>com.hazetrade.weekly_retrain</string>
+
+    <!-- 要执行的程序及参数 -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <!-- ⚠️ 请修改为实际项目路径 -->
+        <string>/Users/zhaoleon/Downloads/hazetrade/scripts/auto_train.sh</string>
+    </array>
+
+    <!-- 执行计划：每周日凌晨 2 点 -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Weekday</key>
+        <integer>0</integer>  <!-- 0 = 周日 -->
+        <key>Hour</key>
+        <integer>2</integer>  <!-- 凌晨 2 点 -->
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <!-- 工作目录（设置为项目根目录） -->
+    <key>WorkingDirectory</key>
+    <!-- ⚠️ 请修改为实际项目路径 -->
+    <string>/Users/zhaoleon/Downloads/hazetrade</string>
+
+    <!-- 标准输出日志 -->
+    <key>StandardOutPath</key>
+    <!-- ⚠️ 请修改为实际项目路径 -->
+    <string>/Users/zhaoleon/Downloads/hazetrade/logs/launchd_stdout.log</string>
+
+    <!-- 标准错误日志 -->
+    <key>StandardErrorPath</key>
+    <!-- ⚠️ 请修改为实际项目路径 -->
+    <string>/Users/zhaoleon/Downloads/hazetrade/logs/launchd_stderr.log</string>
+
+    <!-- 如果任务失败，不自动重启 -->
+    <key>KeepAlive</key>
+    <false/>
+
+    <!-- 在系统启动时不自动运行（仅按计划运行） -->
+    <key>RunAtLoad</key>
+    <false/>
+
+    <!-- 环境变量（可选） -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- Python 输出不缓冲，实时写入日志 -->
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+
+        <!-- 设置 PATH 环境变量（确保能找到 python） -->
+        <key>PATH</key>
+        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <!-- 允许在后台运行 -->
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <!-- 资源限制（可选） -->
+    <!--
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>1024</integer>
+    </dict>
+    -->
+</dict>
+</plist>

@@ -1,0 +1,43 @@
+audit:
+  jsonl_path: data/jsonl/freqtrade_training.jsonl
+  output:
+    formats:
+    - markdown
+    - json
+    report_dir: reports/data_audit/standard_10pct
+    save_visualizations: true
+  performance:
+    chunk_size: 100000
+    max_memory_gb: 100
+    num_workers: 16
+  quality:
+    expected_coins:
+    - BTC/USDT:USDT
+    - ETH/USDT:USDT
+    - SOL/USDT:USDT
+    expected_feature_dim: 590
+    expected_labels:
+    - -1
+    - 0
+    - 1
+    max_nan_ratio: 0.01
+  sampling:
+    enabled: true
+    method: stratified
+    random_seed: 42
+    sample_size: 917090
+  statistics:
+    correlation_threshold: 0.95
+    outlier_method: iqr
+    outlier_threshold: 1.5
+  training:
+    split_strategy: time
+    test_ratio: 0.15
+    train_ratio: 0.7
+    val_ratio: 0.15
+  visualization:
+    dpi: 300
+    figsize:
+    - 12
+    - 8
+    top_features: 50

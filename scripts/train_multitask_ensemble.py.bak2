@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""
+📘 Haze 多时间框架多任务 Ensemble 训练脚本
+====================================================================
+
+功能：
+1. 加载多时间框架数据（1m ~ 3d，共12个时间框架）
+2. 构建多任务标签（方向分类 + 收益率回归）
+3. 训练 PyTorch 多任务 Ensemble 模型（使用 Attention 机制）
+4. 支持 CPU/CUDA/MPS 自动检测与回退
+5. Early Stopping + 模型保存
+
+使用方法：
+    # 基础训练（默认12个时间框架）
+    python scripts/train_multitask_ensemble.py \\
+        --pairs BTC/USDT:USDT ETH/USDT:USDT SOL/USDT:USDT \\
+        --epochs 100 --batch-size 512
+
+    # 自定义时间框架（仅使用6个）
+    python scripts/train_multitask_ensemble.py \\
+        --timeframes 5m 15m 1h 4h 1d 3d \\
+        --alpha 0.7 --beta 0.3  # 更重视分类任务
+
+    # GPU 训练（自动检测 CUDA/MPS）
+    python scripts/train_multitask_ensemble.py \\
+        --device auto \\
+        --batch-size 1024 \\
+        --epochs 200
+
+作者：Claude Code
+版本：v3.0-multitask-ensemble
+日期：2026-01-17
+"""
+
+import argparse
+import json
+import logging
+import sys
+import warnings
+from pathlib import Path
+from datetime import datetime
+from typing import Dict, Any, List, Optional
+
+import numpy as np
+import pandas as pd
+
+# 添加项目根目录到路径
+project_root = Path(__file__).parent.parent
+sys.path.insert(0, str(project_root))
+
+# 设置日志
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger(__name__)
+
+# 禁用不必要的警告
+warnings.filterwarnings('ignore', category=FutureWarning)
+warnings.filterwarnings('ignore', category=UserWarning)
+
+# 导入 Haze 模块
+from haze.data.multi_timeframe_loader import MultiTimeframeDataLoader
+from haze.models.pytorch_multitask import (
+    MultiTaskEnsemble,
+    train_multitask_model,
+    evaluate_multitask_model,
+)
+
+
+
+# ==================== PyTorch 模型模块 ====================
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torch.utils.data import TensorDataset, DataLoader
+    from sklearn.metrics import accuracy_score, roc_auc_score
+    TORCH_AVAILABLE = True
+    
+    print("PyTorch version:", torch.__version__)
+    print("CUDA available:", torch.cuda.is_available())
+    print("MPS available:", hasattr(torch.backends, 'mps') and torch.backends.mps.is_available())
+except ImportError as e:
+    TORCH_AVAILABLE = False
+    logger.error(f"PyTorch 未安装: {e}")
+
+if TORCH_AVAILABLE:
+    class MultiTimeframeEncoder(nn.Module):
+        def __init__(self, n_timeframes, n_features, hidden_dim, dropout=0.2):
+            super().__init__()
+            self.tf_encoders = nn.ModuleList([
+                nn.Sequential(
+                    nn.Linear(n_features, hidden_dim),
+                    nn.ReLU(),
+                    nn.Dropout(dropout),
+                )
+                for _ in range(n_timeframes)
+            ])
+            self.attention = nn.Linear(hidden_dim, 1)
+
+        def forward(self, x):
+            batch_size, n_tf, n_feat = x.shape
+            tf_embeddings = []
+            for i in range(n_tf):
+                emb = self.tf_encoders[i](x[:, i, :])
+                tf_embeddings.append(emb)
+            tf_embeddings = torch.stack(tf_embeddings, dim=1)
+            attn_scores = self.attention(tf_embeddings)
+            attn_weights = F.softmax(attn_scores, dim=1)
+            context = (tf_embeddings * attn_weights).sum(dim=1)
+            return context, attn_weights
+
+    class MultiTaskEnsemble(nn.Module):
+        def __init__(self, n_timeframes, n_features, hidden_dims=[256,128,64], dropout=0.2, use_attention=True):
+            super().__init__()
+            self.use_attention = use_attention
+            if use_attention:
+                self.encoder = MultiTimeframeEncoder(n_timeframes, n_features, hidden_dims[0], dropout)
+                encoder_output_dim = hidden_dims[0]
+            else:
+                self.encoder = nn.Flatten()
+                encoder_output_dim = n_timeframes * n_features
+            
+            layers = []
+            input_dim = encoder_output_dim
+            for hidden_dim in hidden_dims:
+                layers.extend([
+                    nn.Linear(input_dim, hidden_dim),
+                    nn.ReLU(),
+                    nn.Dropout(dropout),
+                ])
+                input_dim = hidden_dim
+            self.shared_backbone = nn.Sequential(*layers)
+            
+            self.direction_head = nn.Sequential(
+                nn.Linear(hidden_dims[-1], 32),
+                nn.ReLU(),
+                nn.Dropout(dropout / 2),
+                nn.Linear(32, 1),
+            )
+            
+            self.regression_head = nn.Sequential(
+                nn.Linear(hidden_dims[-1], 32),
+                nn.ReLU(),
+                nn.Dropout(dropout / 2),
+                nn.Linear(32, 1),
+            )
+
+        def forward(self, x):
+            if self.use_attention:
+                features, attn_weights = self.encoder(x)
+            else:
+                features = self.encoder(x)
+                attn_weights = None
+            shared_features = self.shared_backbone(features)
+            direction_logits = self.direction_head(shared_features)
+            regression_output = self.regression_head(shared_features)
+            return direction_logits, regression_output, attn_weights
+
+    class MultiTaskLoss(nn.Module):
+        def __init__(self, alpha=0.6, beta=0.4):
+            super().__init__()
+            self.alpha = alpha
+            self.beta = beta
+            self.bce = nn.BCEWithLogitsLoss()
+            self.mse = nn.MSELoss()
+
+        def forward(self, direction_logits, regression_output, y_direction, y_return):
+            loss_cls = self.bce(direction_logits, y_direction.unsqueeze(1))
+            valid_mask = ~torch.isnan(y_return)
+            if valid_mask.sum() > 0:
+                loss_reg = self.mse(regression_output[valid_mask], y_return[valid_mask].unsqueeze(1))
+            else:
+                loss_reg = torch.tensor(0.0, device=direction_logits.device)
+            total_loss = self.alpha * loss_cls + self.beta * loss_reg
+            return total_loss, loss_cls, loss_reg
+
+    class PyTorchEnsembleTrainer:
+        def __init__(self, model, loss_fn, learning_rate=1e-3, device='auto'):
+            self.model = model
+            self.loss_fn = loss_fn
+            self.learning_rate = learning_rate
+            self.device = self._detect_device(device)
+            logger.info(f"使用设备: {self.device}")
+            self.model.to(self.device)
+            self.optimizer = torch.optim.Adam(self.model.parameters(), lr=learning_rate)
+
+        def _detect_device(self, device):
+            if device == 'auto':
+                if torch.cuda.is_available():
+                    return torch.device('cuda')
+                elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+                    return torch.device('mps')
+                else:
+                    return torch.device('cpu')
+            else:
+                return torch.device(device)
+
+        def fit(self, train_loader, val_loader, epochs=100, early_stopping_patience=10):
+            logger.info(f"开始训练: {epochs} epochs, patience={early_stopping_patience}")
+            history = {
+                'train_loss': [],
+                'val_loss': [],
+                'val_acc': [],
+                'val_auc': [],
+                'best_val_loss': float('inf'),
+                'best_epoch': 0,
+            }
+            patience_counter = 0
+
+            for epoch in range(epochs):
+                self.model.train()
+                train_loss = 0.0
+                for X_batch, y_dir_batch, y_ret_batch in train_loader:
+                    X_batch = X_batch.to(self.device)
+                    y_dir_batch = y_dir_batch.to(self.device)
+                    y_ret_batch = y_ret_batch.to(self.device)
+                    dir_logits, reg_output, _ = self.model(X_batch)
+                    loss, loss_cls, loss_reg = self.loss_fn(dir_logits, reg_output, y_dir_batch, y_ret_batch)
+                    self.optimizer.zero_grad()
+                    loss.backward()
+                    self.optimizer.step()
+                    train_loss += loss.item()
+                train_loss /= len(train_loader)
+
+                val_metrics = self.validate(val_loader)
+                history['train_loss'].append(train_loss)
+                history['val_loss'].append(val_metrics['loss'])
+                history['val_acc'].append(val_metrics['accuracy'])
+                history['val_auc'].append(val_metrics.get('auc', 0.0))
+
+                logger.info(
+                    f"Epoch {epoch+1}/{epochs} - "
+                    f"train_loss: {train_loss:.4f} - "
+                    f"val_loss: {val_metrics['loss']:.4f} - "
+                    f"val_acc: {val_metrics['accuracy']:.4f} - "
+                    f"val_auc: {val_metrics.get('auc', 0.0):.4f}"
+                )
+
+                if val_metrics['loss'] < history['best_val_loss']:
+                    history['best_val_loss'] = val_metrics['loss']
+                    history['best_epoch'] = epoch + 1
+                    patience_counter = 0
+                    self.best_model_state = {k: v.cpu().clone() for k, v in self.model.state_dict().items()}
+                else:
+                    patience_counter += 1
+                    if patience_counter >= early_stopping_patience:
+                        logger.info(f"Early Stopping at epoch {epoch+1}")
+                        break
+
+            if hasattr(self, 'best_model_state'):
+                self.model.load_state_dict({k: v.to(self.device) for k, v in self.best_model_state.items()})
+
+            logger.info(f"✓ 训练完成！最佳 epoch: {history['best_epoch']}, 最佳验证损失: {history['best_val_loss']:.4f}")
+            return history
+
+        def validate(self, val_loader):
+            self.model.eval()
+            all_preds = []
+            all_probs = []
+            all_labels = []
+            total_loss = 0.0
+
+            with torch.no_grad():
+                for X_batch, y_dir_batch, y_ret_batch in val_loader:
+                    X_batch = X_batch.to(self.device)
+                    y_dir_batch = y_dir_batch.to(self.device)
+                    y_ret_batch = y_ret_batch.to(self.device)
+                    dir_logits, reg_output, _ = self.model(X_batch)
+                    loss, _, _ = self.loss_fn(dir_logits, reg_output, y_dir_batch, y_ret_batch)
+                    total_loss += loss.item()
+                    probs = torch.sigmoid(dir_logits).squeeze().cpu().numpy()
+                    preds = (probs > 0.5).astype(int)
+                    labels = y_dir_batch.cpu().numpy()
+                    all_preds.extend(preds)
+                    all_probs.extend(probs)
+                    all_labels.extend(labels)
+
+            accuracy = accuracy_score(all_labels, all_preds)
+            try:
+                auc = roc_auc_score(all_labels, all_probs)
+            except:
+                auc = 0.0
+
+            return {
+                'loss': total_loss / len(val_loader),
+                'accuracy': accuracy,
+                'auc': auc,
+            }
+
+    def save_pytorch_model(model, metadata, save_path):
+        checkpoint = {
+            'model_state_dict': model.state_dict(),
+            'metadata': metadata,
+        }
+        torch.save(checkpoint, save_path)
+        logger.info(f"✓ 模型已保存: {save_path}")
+
+
+# ==================== 主函数 ====================
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='训练多时间框架多任务 Ensemble 模型',
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+
+    parser.add_argument('--pairs', nargs='+', default=['BTC/USDT:USDT', 'ETH/USDT:USDT', 'SOL/USDT:USDT'])
+    parser.add_argument('--timeframes', nargs='+', default=['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d', '3d'])
+    parser.add_argument('--datadir', type=str, default='user_data/data/binance')
+    parser.add_argument('--timerange', type=str, default='20250101-20250117')
+    parser.add_argument('--hidden-dims', nargs='+', type=int, default=[256, 128, 64])
+    parser.add_argument('--dropout', type=float, default=0.2)
+    parser.add_argument('--use-attention', action='store_true', default=True)
+    parser.add_argument('--no-attention', action='store_false', dest='use_attention')
+    parser.add_argument('--epochs', type=int, default=100)
+    parser.add_argument('--batch-size', type=int, default=512)
+    parser.add_argument('--learning-rate', type=float, default=1e-3)
+    parser.add_argument('--alpha', type=float, default=0.6)
+    parser.add_argument('--beta', type=float, default=0.4)
+    parser.add_argument('--output-dir', type=str, default='haze_models/multitask_ensemble')
+    parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cpu', 'cuda', 'mps'])
+    parser.add_argument('--num-workers', type=int, default=4)
+
+    args = parser.parse_args()
+
+    if not TORCH_AVAILABLE:
+        logger.error("PyTorch 未安装！请运行: pip install torch")
+        sys.exit(1)
+
+    logger.info("=" * 80)
+    logger.info("步骤 1: 加载多时间框架数据")
+    logger.info("=" * 80)
+
+    try:
+        loader = MultiTimeframeDataLoader()
+        dataset = loader.build_multi_tf_dataset(
+            pairs=args.pairs,
+            timeframes=args.timeframes,
+            datadir=Path(args.datadir),
+            start_date=args.timerange.split('-')[0],
+            end_date=args.timerange.split('-')[1],
+        )
+        logger.info(f"数据集形状: {dataset['X'].shape}")
+    except Exception as e:
+        logger.error(f"数据加载失败: {e}")
+        sys.exit(1)
+
+    logger.info("=" * 80)
+    logger.info("步骤 2: 生成多任务标签")
+    logger.info("=" * 80)
+
+    labels = loader.generate_multi_tf_labels(dataset['close'], horizon='3h', direction_threshold=0.001)
+
+    logger.info("=" * 80)
+    logger.info("步骤 3: 划分训练/验证/测试集")
+    logger.info("=" * 80)
+
+    valid_mask = ~(np.isnan(labels['direction']) | np.isnan(labels['return']))
+    X = dataset['X'][valid_mask]
+    y_direction = labels['direction'][valid_mask]
+    y_return = labels['return'][valid_mask]
+
+    logger.info(f"有效样本: {len(X)} / {len(dataset['X'])}")
+
+    n_samples = len(X)
+    train_idx = int(0.7 * n_samples)
+    val_idx = int(0.85 * n_samples)
+
+    X_train, X_val, X_test = X[:train_idx], X[train_idx:val_idx], X[val_idx:]
+    y_dir_train, y_dir_val, y_dir_test = y_direction[:train_idx], y_direction[train_idx:val_idx], y_direction[val_idx:]
+    y_ret_train, y_ret_val, y_ret_test = y_return[:train_idx], y_return[train_idx:val_idx], y_return[val_idx:]
+
+    logger.info(f"训练集: {X_train.shape}, 正类比例: {y_dir_train.mean():.2%}")
+    logger.info(f"验证集: {X_val.shape}, 正类比例: {y_dir_val.mean():.2%}")
+    logger.info(f"测试集: {X_test.shape}, 正类比例: {y_dir_test.mean():.2%}")
+
+    logger.info("=" * 80)
+    logger.info("步骤 4: 创建 PyTorch DataLoader")
+    logger.info("=" * 80)
+
+    train_dataset = TensorDataset(
+        torch.FloatTensor(X_train),
+        torch.FloatTensor(y_dir_train),
+        torch.FloatTensor(y_ret_train),
+    )
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=True if args.device in ['cuda', 'auto'] else False,
+    )
+
+    val_dataset = TensorDataset(
+        torch.FloatTensor(X_val),
+        torch.FloatTensor(y_dir_val),
+        torch.FloatTensor(y_ret_val),
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+    )
+
+    logger.info(f"训练批次: {len(train_loader)}, 验证批次: {len(val_loader)}")
+
+    logger.info("=" * 80)
+    logger.info("步骤 5: 初始化多任务模型")
+    logger.info("=" * 80)
+
+    model = MultiTaskEnsemble(
+        n_timeframes=len(args.timeframes),
+        n_features=dataset['X'].shape[2],
+        hidden_dims=args.hidden_dims,
+        dropout=args.dropout,
+        use_attention=args.use_attention,
+    )
+
+    loss_fn = MultiTaskLoss(alpha=args.alpha, beta=args.beta)
+
+    n_params = sum(p.numel() for p in model.parameters())
+    logger.info(f"模型参数量: {n_params:,}")
+    logger.info(f"使用 Attention: {args.use_attention}")
+    logger.info(f"损失权重: alpha={args.alpha}, beta={args.beta}")
+
+    logger.info("=" * 80)
+    logger.info("步骤 6: 开始训练")
+    logger.info("=" * 80)
+
+    try:
+        trainer = PyTorchEnsembleTrainer(
+            model=model,
+            loss_fn=loss_fn,
+            learning_rate=args.learning_rate,
+            device=args.device,
+        )
+
+        history = trainer.fit(
+            train_loader=train_loader,
+            val_loader=val_loader,
+            epochs=args.epochs,
+            early_stopping_patience=10,
+        )
+
+    except Exception as e:
+        logger.error(f"训练失败: {e}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
+
+    logger.info("=" * 80)
+    logger.info("步骤 7: 测试集评估")
+    logger.info("=" * 80)
+
+    test_dataset = TensorDataset(
+        torch.FloatTensor(X_test),
+        torch.FloatTensor(y_dir_test),
+        torch.FloatTensor(y_ret_test),
+    )
+    test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False)
+
+    test_metrics = trainer.validate(test_loader)
+
+    logger.info(f"测试集损失: {test_metrics['loss']:.4f}")
+    logger.info(f"测试集准确率: {test_metrics['accuracy']:.4f}")
+    logger.info(f"测试集 AUC: {test_metrics['auc']:.4f}")
+
+    logger.info("=" * 80)
+    logger.info("步骤 8: 保存模型")
+    logger.info("=" * 80)
+
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    metadata = {
+        'config': {
+            'n_timeframes': len(args.timeframes),
+            'n_features': dataset['X'].shape[2],
+            'hidden_dims': args.hidden_dims,
+            'dropout': args.dropout,
+            'use_attention': args.use_attention,
+        },
+        'training': {
+            'epochs': args.epochs,
+            'batch_size': args.batch_size,
+            'learning_rate': args.learning_rate,
+            'alpha': args.alpha,
+            'beta': args.beta,
+        },
+        'metrics': {
+            'test_loss': test_metrics['loss'],
+            'test_accuracy': test_metrics['accuracy'],
+            'test_auc': test_metrics['auc'],
+            'best_val_loss': history['best_val_loss'],
+            'best_epoch': history['best_epoch'],
+        },
+        'data': {
+            'feature_names': dataset['feature_names'],
+            'timeframes': args.timeframes,
+            'pairs': args.pairs,
+            'timerange': args.timerange,
+        },
+        'timestamp': datetime.now().isoformat(),
+    }
+
+    save_pytorch_model(model, metadata, output_dir / 'model.pt')
+
+    history_path = output_dir / 'training_history.json'
+    with open(history_path, 'w') as f:
+        json.dump(history, f, indent=2)
+    logger.info(f"✓ 训练历史已保存: {history_path}")
+
+    config_path = output_dir / 'config.json'
+    with open(config_path, 'w') as f:
+        json.dump(vars(args), f, indent=2)
+    logger.info(f"✓ 训练配置已保存: {config_path}")
+
+    print("\n" + "=" * 80)
+    print("🎉 训练完成！")
+    print("=" * 80)
+    print(f"最佳验证损失: {history['best_val_loss']:.4f} (epoch {history['best_epoch']})")
+    print(f"测试集准确率: {test_metrics['accuracy']:.2%}")
+    print(f"测试集 AUC: {test_metrics['auc']:.4f}")
+    print(f"模型保存路径: {output_dir}")
+    print("=" * 80)
+    print("\n下一步：")
+    print(f"  1. 查看训练历史: cat {history_path}")
+    print(f"  2. 集成到策略: 更新 config.haze.json 中的模型路径")
+    print(f"  3. 运行回测验证模型效果")
+    print("=" * 80)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        logger.warning("\n训练被用户中断")
+        sys.exit(0)
+    except Exception as e:
+        logger.error(f"\n训练失败: {e}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)

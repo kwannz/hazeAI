@@ -1,0 +1,43 @@
+# Haze 特定依赖
+# 基于 Freqtrade 的加密交易系统
+
+# ===== 机器学习模型 =====
+lightgbm>=4.0.0
+xgboost>=2.0.0
+scikit-learn>=1.3.0
+
+# ===== 配置管理 =====
+pyyaml>=6.0
+python-dotenv>=1.0.0
+
+# ===== 性能优化 =====
+numba>=0.58.0  # JIT编译加速
+
+# ===== 数据处理（已在 Freqtrade 中，这里明确依赖） =====
+pandas>=2.0.0
+numpy>=1.24.0
+
+# ===== 继承 Freqtrade 核心依赖 =====
+# 确保先安装 Freqtrade 的依赖
+# pip install -r ../requirements.txt
+
+# ===== pySFG 指标依赖 =====
+# pySFG 已集成，确保其依赖已安装
+# ta-lib>=0.6.0  # 已在 Freqtrade requirements.txt
+# technical>=1.5.0  # 已在 Freqtrade requirements.txt
+
+# ===== 可选：高级功能 =====
+# joblib>=1.3.0  # 模型序列化（已在 Freqtrade）
+# plotly>=5.17.0  # 可视化（可选）
+# shap>=0.43.0  # 模型解释性（可选）
+
+# ===== 开发依赖（测试/调试） =====
+# pytest>=7.4.0
+# pytest-cov>=4.1.0
+# black>=23.9.0
+# flake8>=6.1.0
+
+# 注意：
+# 1. 先安装 Freqtrade: pip install -r requirements.txt
+# 2. 再安装 Haze 特定依赖: pip install -r haze/requirements.txt
+# 3. 如需开发依赖，取消注释开发依赖部分

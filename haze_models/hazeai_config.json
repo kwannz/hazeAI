@@ -1,0 +1,9 @@
+{
+  "type": "lag-llama",
+  "name": "hazeai",
+  "path": "./haze_models/hazeai",
+  "source": "time-series-foundation-models/lag-llama",
+  "dtype": "float16",
+  "downloaded_at": "2026-01-18",
+  "description": "Lag-Llama time-series foundation model for crypto prediction (renamed as hazeai)"
+}

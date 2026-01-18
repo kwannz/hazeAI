@@ -1,0 +1,1019 @@
+"""
+📘 Haze Trading Strategy - SFG Indicators Integration
+=====================================================
+
+核心策略：基于 pySFG 指标的多维共振交易系统
+
+三大核心指标：
+1. AISuperTrend (ai_st_*) - AI增强型趋势跟踪
+2. MarketStructureFVG (ms_*) - 市场结构 + FVG 分析
+3. PDArrayBreaker (pd_*) - 供需区域突破
+
+策略逻辑：
+- 做多条件：至少2-3个指标确认多头信号
+- 做空条件：至少2-3个指标确认空头信号（如启用）
+- 动态止损：基于ATR动态调整止损位
+- 风险管理：单笔风险≤2%，风险回报比≥1:2
+"""
+
+import numpy as np
+import pandas as pd
+from datetime import datetime
+from pandas import DataFrame
+from typing import Optional, Dict, Any
+from functools import reduce
+
+from freqtrade.strategy import (
+    IStrategy,
+    Trade,
+    informative,
+)
+from freqtrade.enums import CandleType
+
+# 导入 pySFG 指标
+import sys
+from pathlib import Path
+
+# 添加项目根目录到 Python 路径
+project_root = Path(__file__).parent.parent.parent
+sys.path.insert(0, str(project_root))
+
+# 添加 pySFG 路径（使用正确的导入方式）
+sys.path.insert(0, str(project_root / 'pySFG'))
+
+try:
+    # 使用 sfg_auto_trading 包导入（这是正确的方式）
+    from sfg_auto_trading.indicators.ai_supertrend import AISuperTrend
+    from sfg_auto_trading.indicators.market_structure_fvg import MarketStructureFVG
+    from sfg_auto_trading.indicators.pd_array_breaker import PDArrayBreaker
+    from sfg_auto_trading.indicators.dynamic_macd_ha import DynamicMACDHA  # P1: 添加 MACD 指标
+    from sfg_auto_trading.indicators.atr2_signals import ATR2Signals  # P3.1: 添加 ATR2 Signals
+    from sfg_auto_trading.indicators.pivot_signals import PivotSignals  # P3.1: 添加 Pivot Signals
+    print("✓ Successfully imported pySFG indicators (including DynamicMACDHA, ATR2Signals, PivotSignals)")
+except ImportError as e:
+    print(f"✗ Warning: Could not import pySFG indicators: {e}")
+    raise  # 如果导入失败，应该抛出错误而不是继续
+
+# 导入适配器（使用绝对导入）
+try:
+    from haze.indicators.adapter import IndicatorAdapter
+except ImportError:
+    # 如果相对导入失败，尝试直接导入
+    adapter_path = project_root / 'haze' / 'indicators'
+    sys.path.insert(0, str(adapter_path))
+    from adapter import IndicatorAdapter
+
+from haze.indicators.ml_features import (
+    add_distance_features,
+    add_manual_mtf_features,
+    build_mtf_context,
+    compute_baseline_features,
+    compute_manual_indicator_suite,
+    ensure_timestamp_column,
+    merge_asof_feature,
+)
+
+
+class HazeStrategy(IStrategy):
+    """
+    Haze 核心交易策略
+
+    基于 pySFG 指标套件的多维度共振交易系统，遵循严格的风险控制原则。
+
+    核心理念：
+    - 仅在多个指标形成明确共振时入场
+    - 严格的止损和风险管理
+    - 动态调整止损位（基于ATR）
+    - 优先风险控制，其次盈利
+    """
+
+    # ==================== 基础配置 ====================
+
+    INTERFACE_VERSION = 3
+
+    # 是否支持做空
+    can_short: bool = False
+
+    # 时间周期
+    timeframe = '5m'
+
+    # 启动所需K线数量（确保指标有足够数据）
+    startup_candle_count: int = 200
+
+    # 固定止损（5%）- 会被 custom_stoploss 动态调整
+    stoploss = -0.05
+
+    # 最小盈利目标（阶梯式止盈）
+    minimal_roi = {
+        "0": 0.10,   # 开仓后目标10%
+        "30": 0.05,  # 30分钟后降至5%
+        "60": 0.02,  # 60分钟后降至2%
+    }
+
+    # 追踪止损（可选）
+    trailing_stop = False
+    # trailing_stop_positive = 0.01
+    # trailing_stop_positive_offset = 0.02
+
+    # 仅处理新K线
+    process_only_new_candles = True
+
+    # 使用退出信号
+    use_exit_signal = True
+    exit_profit_only = False
+    ignore_roi_if_entry_signal = False
+
+    # 订单类型
+    order_types = {
+        "entry": "limit",
+        "exit": "limit",
+        "stoploss": "market",
+        "stoploss_on_exchange": False,
+    }
+
+    order_time_in_force = {
+        "entry": "GTC",
+        "exit": "GTC"
+    }
+
+    # ==================== pySFG 指标参数 ====================
+
+    # AI SuperTrend 参数
+    ai_supertrend_params = {
+        'ma_type': 'EMA',
+        'length': 20,
+        'atr_period': 20,
+        'atr_factor': 1.5,
+        'knn_k': 1,
+        'knn_points': 30,
+        'knn_price_len': 2,
+        'knn_st_len': 90,
+        'ai_signals': True
+    }
+
+    # Market Structure & FVG 参数
+    market_structure_params = {
+        'swing_length': 20,
+        'bos_conf_type': 'Candle Close',
+        'choch': True,
+        'is_fvg_to_show': True,
+        'fvg_history_nbr': 7,
+        'is_mitigated_fvg_to_reduce': True
+    }
+
+    # PD Array & Breaker 参数
+    pd_array_params = {
+        'length': 5,
+        'min_body_ratio': 0.6,
+        'use_reversal_check': True,
+        'pd_array_lookback': 50,
+        'breaker_candle_only_body': False,
+        'breaker_candle_2last': False,
+        'till_first_break': True,
+        'only_when_in_pd_array': False,
+        'r1a': 1.0,
+        'r2a': 2.0,
+        'r1b': 1.0,
+        'r2b': 3.0,
+        'r1c': 1.0,
+        'r2c': 4.0,
+    }
+
+    # Dynamic MACD + Heikin Ashi 参数（P1: 新增智能出场指标）
+    dynamic_macd_params = {
+        'fast_period': 12,
+        'slow_period': 26,
+        'signal_period': 9,
+        'ha_smoothing': True,
+    }
+
+    # P3.1: ATR2 Signals 参数（精准入场点 + 自动止损止盈）
+    atr2_signals_params = {
+        'trend_length': 8,
+        'smoothness': 20,
+        'momentum_window': 20,
+        'knn_data_amount': 30,
+        'mlmi_enabled': True,
+    }
+
+    # P3.1: Pivot Signals 参数（波段交易 + 跟踪止损管理）
+    pivot_signals_params = {
+        'leftbars': 10,
+        'rightbars': 10,
+        'volume_ma_length': 20,
+        'atr_multiplier': 1.0,  # SFG 手册推荐
+        'enable_trailing_sl': True,
+    }
+
+    # ==================== 策略初始化 ====================
+
+    def __init__(self, config: dict) -> None:
+        super().__init__(config)
+
+        # 初始化指标适配器
+        self.adapter = IndicatorAdapter()
+
+        # 初始化 pySFG 指标实例
+        self.ai_supertrend = AISuperTrend(params=self.ai_supertrend_params)
+        self.market_structure = MarketStructureFVG(params=self.market_structure_params)
+        self.pd_array_breaker = PDArrayBreaker(params=self.pd_array_params)
+        self.dynamic_macd = DynamicMACDHA(params=self.dynamic_macd_params)  # P1: 添加 MACD 指标实例
+        self.atr2_signals = ATR2Signals(params=self.atr2_signals_params)  # P3.1: 添加 ATR2 Signals 实例
+        self.pivot_signals = PivotSignals(params=self.pivot_signals_params)  # P3.1: 添加 Pivot Signals 实例
+
+        # 日志输出
+        self.logger = self.dp.logger if hasattr(self, 'dp') and self.dp else None
+        self.m4_predictor = None
+        self._m4_predictor_error = None
+        self.m4_direction_predictor = None
+        self._m4_direction_predictor_error = None
+        self._m4_missing_output_logged = False
+
+    # ==================== 指标计算 ====================
+
+    def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        """
+        计算所有技术指标
+
+        流程：
+        1. 准备 DataFrame 格式
+        2. 计算 AI SuperTrend
+        3. 计算 Market Structure & FVG
+        4. 计算 PD Array & Breaker
+        5. 计算辅助指标（ATR、Volume等）
+
+        Args:
+            dataframe: OHLCV 数据
+            metadata: 交易对信息
+
+        Returns:
+            包含所有指标的 DataFrame
+        """
+
+        # 添加 timestamp 列（如果不存在）
+        dataframe = ensure_timestamp_column(dataframe)
+
+        # 数据量检查
+        if len(dataframe) < self.startup_candle_count:
+            self._log(
+                f"⚠ 数据量不足: {len(dataframe)} < {self.startup_candle_count}",
+                level='warning'
+            )
+            return dataframe
+
+        # ==================== 1. pySFG 指标套件 ====================
+        mtf_frames = {}
+        if hasattr(self, "dp") and self.dp and metadata.get("pair"):
+            try:
+                one_min_df = self.dp.get_pair_dataframe(metadata["pair"], "1m")
+                if not one_min_df.empty:
+                    mtf_frames["1m"] = one_min_df
+            except Exception as exc:
+                self._log(f"1m 数据加载失败: {exc}", level="warning")
+
+        context = build_mtf_context(
+            base_df=dataframe,
+            base_timeframe=self.timeframe,
+            mtf_frames=mtf_frames,
+        )
+
+        try:
+            dataframe = compute_manual_indicator_suite(dataframe, context=context)
+            self._log("✓ pySFG 指标套件计算完成")
+        except Exception as exc:
+            self._log(f"✗ pySFG 指标套件计算失败: {exc}", level="error")
+
+        try:
+            dataframe = add_manual_mtf_features(dataframe, base_timeframe=self.timeframe)
+        except Exception as exc:
+            self._log(f"✗ 多周期特征计算失败: {exc}", level="warning")
+
+        try:
+            dataframe = self._merge_mark_funding(dataframe, metadata)
+        except Exception as exc:
+            self._log(f"✗ 资金费率/标记价合并失败: {exc}", level="warning")
+
+        # ==================== 2. 基线特征 ====================
+        fee_bps = float(self._get_m4_config().get("fee_bps", 4.0))
+        dataframe = compute_baseline_features(dataframe, fee_bps=fee_bps)
+        dataframe = add_distance_features(dataframe)
+
+        # ==================== 3. 辅助指标 ====================
+
+        # ATR（用于动态止损）
+        dataframe['atr'] = dataframe['ai_st_atr'].copy() if 'ai_st_atr' in dataframe.columns else 0
+
+        # Volume MA（成交量确认）
+        dataframe['volume_ma'] = dataframe['volume'].rolling(window=20).mean()
+
+        # ==================== 6. 综合信号强度评分 ====================
+
+        # 多头信号强度 [0-3]
+        dataframe['long_signal_strength'] = self._calculate_long_strength(dataframe)
+
+        # 空头信号强度 [0-3]（如启用做空）
+        if self.can_short:
+            dataframe['short_signal_strength'] = self._calculate_short_strength(dataframe)
+
+        dataframe = self._apply_m4_predictions(dataframe)
+        dataframe = self._apply_m4_direction_predictions(dataframe)
+
+        return dataframe
+
+    # ==================== 信号强度计算 ====================
+
+    def _calculate_long_strength(self, df: DataFrame) -> pd.Series:
+        """
+        计算多头信号强度（0-3分）
+
+        评分标准：
+        - AI SuperTrend 看涨：+1 分
+        - Market Structure 看涨（BOS/CHoCH）：+1 分
+        - PD Array 看涨（Breaker触发）：+1 分
+
+        Returns:
+            信号强度 Series [0, 1, 2, 3]
+        """
+        strength = pd.Series(0, index=df.index)
+
+        # 1. AI SuperTrend 多头信号
+        if 'ai_st_direction' in df.columns:
+            # direction == -1 表示看涨
+            ai_st_bullish = (df['ai_st_direction'] == -1)
+            strength += ai_st_bullish.astype(int)
+
+        # 2. Market Structure 多头信号
+        if 'ms_trend' in df.columns and 'ms_bos' in df.columns:
+            # 趋势为 bullish 且 BOS 发生
+            ms_bullish = (df['ms_trend'] == 'bullish') | (df['ms_bos'] == True)
+            strength += ms_bullish.astype(int)
+
+        # 3. PD Array 多头信号
+        if 'pd_bullish_breaker' in df.columns and 'pd_sign_up' in df.columns:
+            # 检测到 Bullish Breaker 或 做多信号
+            pd_bullish = (df['pd_bullish_breaker'] == True) | (df['pd_sign_up'] == True)
+            strength += pd_bullish.astype(int)
+
+        return strength
+
+    def _calculate_short_strength(self, df: DataFrame) -> pd.Series:
+        """
+        计算空头信号强度（0-3分）
+
+        评分标准：
+        - AI SuperTrend 看跌：+1 分
+        - Market Structure 看跌：+1 分
+        - PD Array 看跌：+1 分
+
+        Returns:
+            信号强度 Series [0, 1, 2, 3]
+        """
+        strength = pd.Series(0, index=df.index)
+
+        # 1. AI SuperTrend 空头信号
+        if 'ai_st_direction' in df.columns:
+            # direction == 1 表示看跌
+            ai_st_bearish = (df['ai_st_direction'] == 1)
+            strength += ai_st_bearish.astype(int)
+
+        # 2. Market Structure 空头信号
+        if 'ms_trend' in df.columns:
+            ms_bearish = (df['ms_trend'] == 'bearish')
+            strength += ms_bearish.astype(int)
+
+        # 3. PD Array 空头信号
+        if 'pd_bearish_breaker' in df.columns and 'pd_sign_dn' in df.columns:
+            pd_bearish = (df['pd_bearish_breaker'] == True) | (df['pd_sign_dn'] == True)
+            strength += pd_bearish.astype(int)
+
+        return strength
+
+    # ==================== 入场信号 ====================
+
+    def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        """
+        P3.1 优化：扩展信号评分系统，集成 ATR2 和 Pivot 加权确认
+
+        新评分体系：
+        - 基础评分（0-3）= AI SuperTrend + Market Structure + PD Array
+        - 加权确认（0-1）= ATR2 (0.5) + Pivot (0.5)
+        - 最终评分 = 基础评分 + 加权确认（最高 4 分）
+
+        做多条件（两种模式）：
+        1. 标准共振：final_strength >= 2.0
+        2. 强确认降低阈值：base_strength >= 1.5 AND (ATR2 OR Pivot 确认)
+
+        Args:
+            dataframe: 包含指标的 DataFrame
+            metadata: 交易对信息
+
+        Returns:
+            包含 enter_long/enter_short 列的 DataFrame
+        """
+
+        # ==================== P3.1: 计算 ATR2 和 Pivot 加权确认 ====================
+
+        # ATR2 确认信号（0 或 0.5）
+        atr2_confirmation = pd.Series(0.0, index=dataframe.index)
+        # 注意：由于 prefix='atr2'，列名是 atr2_atr2_buy_signal
+        if 'atr2_atr2_buy_signal' in dataframe.columns:
+            atr2_confirmation = (dataframe['atr2_atr2_buy_signal'] == True).astype(float) * 0.5
+            atr2_count = atr2_confirmation.sum()
+            self._log(f"   ATR2 确认信号: {atr2_count} 次")
+
+        # Pivot 确认信号（0 或 0.5，需结合成交量）
+        pivot_confirmation = pd.Series(0.0, index=dataframe.index)
+        # 注意：Pivot 的信号列名是 pivot_buy_signal（由于 prefix='pivot'，变成 pivot_pivot_buy_signal）
+        # 但实际上 Pivot 使用 pivot_longtrade > 0 表示买入
+        if 'pivot_pivot_longtrade' in dataframe.columns:
+            # Pivot 买入信号需结合成交量确认（高于均量 1.2 倍）
+            pivot_with_volume = (
+                (dataframe['pivot_pivot_longtrade'] > 0) &
+                (dataframe['volume'] > dataframe['volume_ma'] * 1.2)
+            )
+            pivot_confirmation = pivot_with_volume.astype(float) * 0.5
+            pivot_count = pivot_confirmation.sum()
+            self._log(f"   Pivot 确认信号: {pivot_count} 次")
+
+        # 最终信号强度 = 基础评分 + 加权确认
+        final_long_strength = dataframe['long_signal_strength'] + atr2_confirmation + pivot_confirmation
+
+        # 存储最终评分用于调试
+        dataframe['final_long_strength'] = final_long_strength
+
+        # ==================== 做多信号 ====================
+
+        # 条件 1：标准共振（final_strength >= 2.0）
+        condition_standard = (final_long_strength >= 2.0)
+
+        # 条件 2：强确认降低阈值（base >= 1.5 AND 有确认）
+        condition_lowered_threshold = (
+            (dataframe['long_signal_strength'] >= 1.5) &
+            ((atr2_confirmation > 0) | (pivot_confirmation > 0))
+        )
+
+        dataframe.loc[
+            (
+                # 核心：两种模式之一满足
+                (condition_standard | condition_lowered_threshold)
+                &
+                # 成交量确认：当前成交量高于均量的1.2倍（过滤低成交量噪声）
+                (dataframe['volume'] > dataframe['volume_ma'] * 1.2)
+                &
+                # AI SuperTrend 确认：价格在SuperTrend线上方
+                (
+                    (dataframe['close'] > dataframe['ai_st_supertrend'])
+                    if 'ai_st_supertrend' in dataframe.columns
+                    else True
+                )
+                &
+                # 避免在空头信号强烈时入场
+                (
+                    (dataframe['short_signal_strength'] < 2)
+                    if self.can_short and 'short_signal_strength' in dataframe.columns
+                    else True
+                )
+                &
+                # 基础条件：有成交量
+                (dataframe['volume'] > 0)
+                &
+                # ML 预测过滤（如启用）
+                (self._m4_entry_filter(dataframe, side="long"))
+            ),
+            'enter_long'
+        ] = 1
+
+        # 统计入场信号
+        entry_count = (dataframe['enter_long'] == 1).sum()
+        self._log(f"✓ 做多入场信号生成完成: {entry_count} 次")
+
+        # ==================== 做空信号（如启用）====================
+
+        if self.can_short:
+            # ATR2 空头确认
+            atr2_confirmation_short = pd.Series(0.0, index=dataframe.index)
+            if 'atr2_atr2_sell_signal' in dataframe.columns:
+                atr2_confirmation_short = (dataframe['atr2_atr2_sell_signal'] == True).astype(float) * 0.5
+
+            # Pivot 空头确认
+            pivot_confirmation_short = pd.Series(0.0, index=dataframe.index)
+            if 'pivot_pivot_shorttrade' in dataframe.columns:
+                pivot_with_volume_short = (
+                    (dataframe['pivot_pivot_shorttrade'] > 0) &
+                    (dataframe['volume'] > dataframe['volume_ma'] * 1.2)
+                )
+                pivot_confirmation_short = pivot_with_volume_short.astype(float) * 0.5
+
+            # 最终空头信号强度
+            final_short_strength = dataframe['short_signal_strength'] + atr2_confirmation_short + pivot_confirmation_short
+            dataframe['final_short_strength'] = final_short_strength
+
+            # 条件 1：标准共振
+            condition_standard_short = (final_short_strength >= 2.0)
+
+            # 条件 2：强确认降低阈值
+            condition_lowered_threshold_short = (
+                (dataframe['short_signal_strength'] >= 1.5) &
+                ((atr2_confirmation_short > 0) | (pivot_confirmation_short > 0))
+            )
+
+            dataframe.loc[
+                (
+                    # 核心：两种模式之一满足
+                    (condition_standard_short | condition_lowered_threshold_short)
+                    &
+                    # 成交量确认：高于均量的1.2倍
+                    (dataframe['volume'] > dataframe['volume_ma'] * 1.2)
+                    &
+                    # AI SuperTrend 确认：价格在SuperTrend线下方
+                    (
+                        (dataframe['close'] < dataframe['ai_st_supertrend'])
+                        if 'ai_st_supertrend' in dataframe.columns
+                        else True
+                    )
+                    &
+                    # 避免在多头信号强烈时入场
+                    (dataframe['long_signal_strength'] < 2)
+                    &
+                    # 基础条件
+                    (dataframe['volume'] > 0)
+                    &
+                    # ML 预测过滤（如启用）
+                    (self._m4_entry_filter(dataframe, side="short"))
+                ),
+                'enter_short'
+            ] = 1
+
+            entry_count_short = (dataframe['enter_short'] == 1).sum()
+            self._log(f"✓ 做空入场信号生成完成: {entry_count_short} 次")
+
+        return dataframe
+
+    # ==================== 出场信号 ====================
+
+    def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        """
+        P1 优化：基于 DynamicMACDHA 的智能出场逻辑
+
+        核心策略（根据 SFG 手册推荐）：
+        "当动态MACD平均K线颜色变化时考虑退出"
+
+        出场信号层次：
+        1. 主要信号：MACD Histogram 转向 或 Heikin Ashi 反转
+        2. 确认信号：MACD 趋势从 bullish 变为 bearish
+        3. 强烈信号：MACD 穿越零线向下
+
+        保留机制：
+        - ROI 自动止盈（配置文件控制）
+        - Trailing Stop 追踪止盈（配置文件控制）
+        - 放宽 Stop Loss 到 -5%（仅作紧急止损）
+
+        Args:
+            dataframe: 包含指标的 DataFrame
+            metadata: 交易对信息
+
+        Returns:
+            包含 exit_long/exit_short 列的 DataFrame
+        """
+
+        # ==================== 做多出场（MACD 反转信号）====================
+
+        conditions_exit_long = []
+
+        # 信号1：MACD Histogram 转向 或 Heikin Ashi 空头反转
+        macd_reversal_signal = pd.Series(False, index=dataframe.index)
+
+        if 'macd_hist_turn_down' in dataframe.columns:
+            macd_reversal_signal |= (dataframe['macd_hist_turn_down'] == True)
+
+        if 'macd_ha_swing_bearish' in dataframe.columns:
+            macd_reversal_signal |= (dataframe['macd_ha_swing_bearish'] == True)
+
+        if macd_reversal_signal.any():
+            conditions_exit_long.append(macd_reversal_signal)
+            self._log(f"   添加 MACD 反转信号（Histogram/HA）")
+
+        # 信号2：MACD 趋势反转（从多头变空头，确认信号）
+        if 'macd_trend' in dataframe.columns:
+            macd_trend_reversal = (
+                (dataframe['macd_trend'] == 'bearish') &  # 当前为空头
+                (dataframe['macd_trend'].shift(1) == 'bullish')  # 前一根为多头（确认反转）
+            )
+            if macd_trend_reversal.any():
+                conditions_exit_long.append(macd_trend_reversal)
+                self._log(f"   添加 MACD 趋势反转信号")
+
+        # 信号3：MACD 零线下穿（强烈空头信号）
+        if 'macd_zero_cross_down' in dataframe.columns:
+            macd_zero_cross = (dataframe['macd_zero_cross_down'] == True)
+            if macd_zero_cross.any():
+                conditions_exit_long.append(macd_zero_cross)
+                self._log(f"   添加 MACD 零线下穿信号")
+
+        # 应用出场条件（OR 逻辑，任一 MACD 信号触发即可）
+        if len(conditions_exit_long) > 0:
+            dataframe.loc[
+                reduce(lambda x, y: x | y, conditions_exit_long) &
+                (dataframe['volume'] > 0),
+                'exit_long'
+            ] = 1
+            self._log(f"✓ MACD 做多出场信号已生成（{len(conditions_exit_long)} 种信号）")
+        else:
+            self._log(f"⚠ 未找到任何 MACD 出场信号列，请检查指标计算", level='warning')
+
+        m4_exit_long = self._m4_exit_filter(dataframe, side="long")
+        if m4_exit_long.any():
+            dataframe.loc[m4_exit_long & (dataframe['volume'] > 0), 'exit_long'] = 1
+            self._log("✓ m4promax 做多出场信号已生成")
+
+        # ==================== 做空出场（MACD 反转信号）====================
+
+        if self.can_short:
+            conditions_exit_short = []
+
+            # 信号1：MACD Histogram 转向 或 Heikin Ashi 多头反转
+            macd_reversal_signal_short = pd.Series(False, index=dataframe.index)
+
+            if 'macd_hist_turn_up' in dataframe.columns:
+                macd_reversal_signal_short |= (dataframe['macd_hist_turn_up'] == True)
+
+            if 'macd_ha_swing_bullish' in dataframe.columns:
+                macd_reversal_signal_short |= (dataframe['macd_ha_swing_bullish'] == True)
+
+            if macd_reversal_signal_short.any():
+                conditions_exit_short.append(macd_reversal_signal_short)
+
+            # 信号2：MACD 趋势反转（从空头变多头）
+            if 'macd_trend' in dataframe.columns:
+                macd_trend_reversal_short = (
+                    (dataframe['macd_trend'] == 'bullish') &
+                    (dataframe['macd_trend'].shift(1) == 'bearish')
+                )
+                if macd_trend_reversal_short.any():
+                    conditions_exit_short.append(macd_trend_reversal_short)
+
+            # 信号3：MACD 零线上穿
+            if 'macd_zero_cross_up' in dataframe.columns:
+                macd_zero_cross_short = (dataframe['macd_zero_cross_up'] == True)
+                if macd_zero_cross_short.any():
+                    conditions_exit_short.append(macd_zero_cross_short)
+
+            # 应用出场条件
+            if len(conditions_exit_short) > 0:
+                dataframe.loc[
+                    reduce(lambda x, y: x | y, conditions_exit_short) &
+                    (dataframe['volume'] > 0),
+                    'exit_short'
+                ] = 1
+                self._log(f"✓ MACD 做空出场信号已生成（{len(conditions_exit_short)} 种信号）")
+
+            m4_exit_short = self._m4_exit_filter(dataframe, side="short")
+            if m4_exit_short.any():
+                dataframe.loc[m4_exit_short & (dataframe['volume'] > 0), 'exit_short'] = 1
+                self._log("✓ m4promax 做空出场信号已生成")
+
+        # ==================== P3.1: Pivot 最大利润线出场 ====================
+
+        # 做多 Pivot 最大利润线出场
+        # 注意：列名是 pivot_pivot_bullmaxprofpoint（由于 prefix='pivot'）
+        if 'pivot_pivot_bullmaxprofpoint' in dataframe.columns:
+            pivot_exit_long = (
+                (dataframe['enter_long'] == 1) &
+                ~dataframe['pivot_pivot_bullmaxprofpoint'].isna() &
+                (dataframe['close'] >= dataframe['pivot_pivot_bullmaxprofpoint'])
+            )
+            if pivot_exit_long.any():
+                dataframe.loc[pivot_exit_long, 'exit_long'] = 1
+                pivot_exit_count = pivot_exit_long.sum()
+                self._log(f"   添加 Pivot 最大利润线出场信号: {pivot_exit_count} 次")
+
+        # 做空 Pivot 最大利润线出场（如启用）
+        # 注意：列名是 pivot_pivot_bearmaxprofpoint
+        if self.can_short and 'pivot_pivot_bearmaxprofpoint' in dataframe.columns:
+            pivot_exit_short = (
+                (dataframe['enter_short'] == 1) &
+                ~dataframe['pivot_pivot_bearmaxprofpoint'].isna() &
+                (dataframe['close'] <= dataframe['pivot_pivot_bearmaxprofpoint'])
+            )
+            if pivot_exit_short.any():
+                dataframe.loc[pivot_exit_short, 'exit_short'] = 1
+                pivot_exit_count_short = pivot_exit_short.sum()
+                self._log(f"   添加 Pivot 最大利润线出场信号（空头）: {pivot_exit_count_short} 次")
+
+        return dataframe
+
+    # ==================== 动态止损 ====================
+
+    def custom_stoploss(
+        self,
+        pair: str,
+        trade: Trade,
+        current_time: datetime,
+        current_rate: float,
+        current_profit: float,
+        after_fill: bool,
+        **kwargs
+    ) -> Optional[float]:
+        """
+        P2 优化：基于 SFG 手册推荐的动态 ATR 止损策略
+
+        核心策略（根据 SFG_Indicators_Manual.md 第 353-356 行）：
+        1. 根据 ATR2 信号计算的止损位置设置初始止损
+        2. 使用跟踪止损保护利润（配置文件中启用）
+        3. 根据 ATR 值动态调整，在波动性较大时扩大止损范围
+
+        实施逻辑：
+        - 初始止损：-2.0 * ATR（行业标准 ATR-based 止损）
+        - 盈利 > 1.5%：收紧到 -1.5 * ATR（保护利润）
+        - 盈利 > 3%：收紧到 -1.0 * ATR（锁定大部分利润）
+        - 边界限制：最小 -2%，最大 -5%（防止极端情况）
+
+        配合 Trailing Stop（config.json 中配置）：
+        - trailing_stop: true
+        - trailing_stop_positive: 0.005 (0.5%)
+        - trailing_stop_positive_offset: 0.015 (1.5%)
+
+        Args:
+            pair: 交易对
+            trade: 当前交易
+            current_time: 当前时间
+            current_rate: 当前价格
+            current_profit: 当前盈利（百分比，0.01 = 1%）
+            after_fill: 是否在订单成交后
+
+        Returns:
+            止损百分比（负数）或 None（使用配置文件默认值）
+        """
+
+        # 获取最新数据
+        dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+
+        if dataframe is None or len(dataframe) == 0:
+            self._log(f"⚠ [{pair}] 无法获取 DataFrame，使用默认止损", level='warning')
+            return None
+
+        # 获取最新 K 线的 ATR 值（AI SuperTrend 已计算）
+        latest_row = dataframe.iloc[-1]
+        atr = latest_row.get('atr', 0)
+
+        if atr <= 0:
+            self._log(f"⚠ [{pair}] ATR 无效 ({atr})，使用固定止损 -5%", level='warning')
+            return -0.05
+
+        # 计算当前价格的 ATR 百分比
+        atr_pct = (atr / current_rate) if current_rate > 0 else 0
+
+        if atr_pct <= 0:
+            return -0.05
+
+        # 动态止损策略（根据盈利情况调整 ATR 倍数）
+        if current_profit > 0.03:  # 盈利 > 3%
+            # 收紧止损，保护大部分利润
+            atr_multiplier = 1.0
+            self._log(f"  [{pair}] 盈利 {current_profit*100:.2f}% > 3%，收紧止损到 1.0*ATR")
+        elif current_profit > 0.015:  # 盈利 > 1.5%
+            # 适度收紧，保护利润
+            atr_multiplier = 1.5
+            self._log(f"  [{pair}] 盈利 {current_profit*100:.2f}% > 1.5%，收紧止损到 1.5*ATR")
+        else:
+            # 初始止损（保守，避免正常波动触发）
+            atr_multiplier = 2.0
+
+        stoploss = -atr_multiplier * atr_pct
+
+        # 边界限制（根据 SFG 手册：在高波动时扩大止损范围）
+        stoploss = max(stoploss, -0.05)  # 最大止损 -5%
+        stoploss = min(stoploss, -0.02)  # 最小止损 -2%
+
+        self._log(
+            f"  [{pair}] 动态 ATR 止损: {stoploss*100:.2f}% "
+            f"(ATR={atr:.2f}, 倍数={atr_multiplier}, 当前盈利={current_profit*100:.2f}%)"
+        )
+
+        # ==================== P3.1: ATR2 止损参考（仅记录对比，不实际使用）====================
+        # 注意：ATR2 Signals 可能没有直接的 SL 输出列，这里仅作为预留功能
+        # 未来可根据 ATR2 手册中的止损算法（1.0x ATR）来计算
+        try:
+            # 检查是否有 ATR2 的 ATR 值
+            if 'atr2_atr2_atr' in latest_row and not pd.isna(latest_row['atr2_atr2_atr']):
+                atr2_atr = latest_row['atr2_atr2_atr']
+                # 根据 SFG 手册：ATR2 使用 1.0x ATR 作为止损
+                atr2_sl_pct = -(atr2_atr / current_rate) if current_rate > 0 else -0.05
+                self._log(
+                    f"  [{pair}] ATR2 建议止损: {atr2_sl_pct*100:.2f}% (1.0x ATR) "
+                    f"| 当前使用: {stoploss*100:.2f}% | 差异: {(atr2_sl_pct - stoploss)*100:.2f}%"
+                )
+        except Exception as e:
+            # 静默处理，不影响主逻辑
+            pass
+
+        return stoploss
+
+    # ==================== 辅助方法 ====================
+
+    def _get_m4_config(self) -> Dict[str, Any]:
+        if hasattr(self, "config") and isinstance(self.config, dict):
+            return self.config.get("m4promax", {}) or {}
+        return {}
+
+    def _resolve_m4_model_dir(self, model_path: str) -> Path:
+        model_dir = Path(model_path)
+        if model_dir.is_absolute():
+            return model_dir
+        base_userdir = Path(self.config.get("user_data_dir", "user_data"))
+        return base_userdir / model_dir
+
+    def _maybe_load_m4_predictor(self) -> None:
+        cfg = self._get_m4_config()
+        if not cfg.get("enabled", False):
+            return
+        if self.m4_predictor or self._m4_predictor_error:
+            return
+
+        model_path = cfg.get("model_path")
+        if not model_path:
+            self._m4_predictor_error = "missing model_path"
+            self._log("m4promax 已启用但未配置 model_path", level="warning")
+            return
+
+        model_dir = self._resolve_m4_model_dir(model_path)
+        try:
+            from haze.models.m4promax import M4ProMaxPredictor
+
+            self.m4_predictor = M4ProMaxPredictor(
+                model_dir, feature_names=cfg.get("features")
+            )
+            self._log(f"m4promax 模型加载完成: {model_dir}")
+        except Exception as exc:
+            self._m4_predictor_error = str(exc)
+            self._log(f"m4promax 模型加载失败: {exc}", level="warning")
+
+    def _apply_m4_predictions(self, dataframe: DataFrame) -> DataFrame:
+        cfg = self._get_m4_config()
+        if not cfg.get("enabled", False):
+            return dataframe
+
+        self._maybe_load_m4_predictor()
+        if not self.m4_predictor:
+            return dataframe
+
+        output_col = cfg.get("output_column", "ml_pred")
+        try:
+            self.m4_predictor.predict_dataframe(dataframe, output_column=output_col)
+        except Exception as exc:
+            self._m4_predictor_error = str(exc)
+            self.m4_predictor = None
+            self._log(f"m4promax 预测失败: {exc}", level="warning")
+        return dataframe
+
+    def _get_m4_task(self, cfg: Dict[str, Any]) -> str:
+        task = cfg.get("prediction_task", "auto")
+        if task in {"classification", "regression"}:
+            return task
+        if self.m4_predictor and getattr(self.m4_predictor, "metadata", None):
+            return self.m4_predictor.metadata.task
+        return "regression"
+
+    def _get_m4_thresholds(self, cfg: Dict[str, Any]) -> Dict[str, float]:
+        task = self._get_m4_task(cfg)
+        if task == "classification":
+            long_thr = cfg.get("prediction_long_threshold")
+            short_thr = cfg.get("prediction_short_threshold")
+            exit_thr = cfg.get("prediction_exit_threshold")
+            if long_thr is None:
+                long_thr = 0.55
+            if short_thr is None:
+                short_thr = 1.0 - long_thr
+            if exit_thr is None:
+                exit_thr = 0.5
+        else:
+            long_thr = cfg.get("prediction_long_threshold")
+            short_thr = cfg.get("prediction_short_threshold")
+            exit_thr = cfg.get("prediction_exit_threshold")
+            if long_thr is None:
+                long_thr = 0.0
+            if short_thr is None:
+                short_thr = -long_thr
+            if exit_thr is None:
+                exit_thr = 0.0
+        return {"long": float(long_thr), "short": float(short_thr), "exit": float(exit_thr)}
+
+    def _m4_entry_filter(self, dataframe: DataFrame, *, side: str) -> pd.Series:
+        cfg = self._get_m4_config()
+        if not cfg.get("use_prediction_entry", False):
+            return pd.Series(True, index=dataframe.index)
+
+        output_col = cfg.get("output_column", "ml_pred")
+        if output_col not in dataframe.columns:
+            if not self._m4_missing_output_logged:
+                self._log(f"m4promax 输出列缺失: {output_col}", level="warning")
+                self._m4_missing_output_logged = True
+            return pd.Series(False, index=dataframe.index)
+
+        thresholds = self._get_m4_thresholds(cfg)
+        preds = dataframe[output_col]
+        if side == "long":
+            return preds.notna() & (preds >= thresholds["long"])
+        return preds.notna() & (preds <= thresholds["short"])
+
+    def _m4_exit_filter(self, dataframe: DataFrame, *, side: str) -> pd.Series:
+        cfg = self._get_m4_config()
+        if not cfg.get("use_prediction_exit", False):
+            return pd.Series(False, index=dataframe.index)
+
+        output_col = cfg.get("output_column", "ml_pred")
+        if output_col not in dataframe.columns:
+            return pd.Series(False, index=dataframe.index)
+
+        thresholds = self._get_m4_thresholds(cfg)
+        preds = dataframe[output_col]
+        if self._get_m4_task(cfg) == "classification":
+            if side == "long":
+                return preds.notna() & (preds <= thresholds["exit"])
+            return preds.notna() & (preds >= (1.0 - thresholds["exit"]))
+        if side == "long":
+            return preds.notna() & (preds <= thresholds["exit"])
+        return preds.notna() & (preds >= -thresholds["exit"])
+
+    def _log(self, message: str, level: str = 'info') -> None:
+        """
+        统一日志输出
+
+        Args:
+            message: 日志内容
+            level: 日志级别 (info/warning/error)
+        """
+        if self.logger:
+            if level == 'warning':
+                self.logger.warning(f"[HazeStrategy] {message}")
+            elif level == 'error':
+                self.logger.error(f"[HazeStrategy] {message}")
+            else:
+                self.logger.info(f"[HazeStrategy] {message}")
+        else:
+            print(f"[HazeStrategy] {message}")
+
+    def informative_pairs(self):
+        """
+        定义额外的信息对（可选）
+
+        Returns:
+            [(pair, timeframe), ...]
+        """
+        return []
+
+    # ==================== 绘图配置（可选）====================
+
+    plot_config = {
+        'main_plot': {
+            'ai_st_supertrend': {'color': 'blue', 'type': 'line'},
+        },
+        'subplots': {
+            "Signal Strength": {
+                'long_signal_strength': {'color': 'green'},
+                'short_signal_strength': {'color': 'red'},
+            },
+            "ATR": {
+                'atr': {'color': 'orange'},
+            },
+        }
+    }
+
+
+# ==================== 模块测试 ====================
+
+if __name__ == "__main__":
+    """
+    策略模块测试
+
+    用法：
+        python haze_strategy.py
+    """
+
+    print("=" * 80)
+    print("Haze Strategy - Module Test")
+    print("=" * 80)
+
+    # 创建测试配置
+    test_config = {
+        'stake_currency': 'USDT',
+        'dry_run': True,
+    }
+
+    # 初始化策略
+    strategy = HazeStrategy(config=test_config)
+
+    print(f"\n策略名称: {strategy.__class__.__name__}")
+    print(f"时间周期: {strategy.timeframe}")
+    print(f"启动K线数: {strategy.startup_candle_count}")
+    print(f"固定止损: {strategy.stoploss * 100}%")
+    print(f"是否支持做空: {strategy.can_short}")
+
+    print("\n指标实例:")
+    print(f"  - AI SuperTrend: {strategy.ai_supertrend}")
+    print(f"  - Market Structure: {strategy.market_structure}")
+    print(f"  - PD Array Breaker: {strategy.pd_array_breaker}")
+
+    print("\n" + "=" * 80)
+    print("✓ Haze Strategy 模块加载成功")
+    print("=" * 80)

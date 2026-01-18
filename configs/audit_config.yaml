@@ -1,0 +1,62 @@
+# 数据审核系统配置
+# 用于 hazetrade 项目的 JSONL 训练数据审核
+
+audit:
+  # 输入数据路径
+  jsonl_path: "data/jsonl/freqtrade_training.jsonl"
+
+  # 采样配置
+  sampling:
+    enabled: true               # 是否启用采样
+    method: "stratified"        # 采样方法：stratified（分层）或 random（随机）
+    sample_size: 917090         # 目标采样数量（默认 10% ≈ 917k）
+    random_seed: 42             # 随机种子（确保可重复性）
+
+  # 性能配置
+  performance:
+    num_workers: 16             # 并行工作进程数（M4 Pro Max 16 核心）
+    chunk_size: 100000          # 每批加载的样本数
+    max_memory_gb: 100          # 最大可用内存（GB）
+
+  # 质量检查配置
+  quality:
+    expected_feature_dim: 590   # 预期特征维度
+    max_nan_ratio: 0.01         # 最大允许 NaN 比率（1%）
+    expected_coins:             # 预期币种列表
+      - "BTC/USDT:USDT"
+      - "ETH/USDT:USDT"
+      - "SOL/USDT:USDT"
+    expected_labels:            # 预期标签值
+      - -1                      # DOWN
+      - 0                       # NEUTRAL
+      - 1                       # UP
+
+  # 统计分析配置
+  statistics:
+    correlation_threshold: 0.95 # 高相关性阈值
+    outlier_method: "iqr"       # 异常值检测方法：iqr 或 zscore
+    outlier_threshold: 1.5      # IQR 倍数（1.5 为标准值）
+    stationarity_sample_size: 10000  # ADF 平稳性测试采样数
+
+  # 训练配置
+  training:
+    split_strategy: "time"      # 划分策略：time（时序）或 random（随机）
+    train_ratio: 0.70           # 训练集比例
+    val_ratio: 0.15             # 验证集比例
+    test_ratio: 0.15            # 测试集比例
+
+  # 可视化配置
+  visualization:
+    dpi: 300                    # 图片分辨率（DPI）
+    figsize: [12, 8]            # 图片尺寸（英寸）
+    top_features: 50            # 显示的 Top-N 特征数量
+    style: "seaborn-v0_8-darkgrid"  # matplotlib 样式
+
+  # 输出配置
+  output:
+    report_dir: "reports/data_audit"  # 报告输出目录
+    formats:                    # 报告格式
+      - "markdown"
+      - "json"
+    save_visualizations: true   # 是否保存可视化图表
+    timestamp_dir: true         # 是否创建时间戳子目录

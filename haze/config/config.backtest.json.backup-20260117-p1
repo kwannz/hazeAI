@@ -1,0 +1,92 @@
+{
+    "$schema": "https://schema.freqtrade.io/schema.json",
+    "trading_mode": "futures",
+    "margin_mode": "isolated",
+    "max_open_trades": 3,
+    "stake_currency": "USDT",
+    "stake_amount": 100,
+    "tradable_balance_ratio": 0.95,
+    "fiat_display_currency": "USD",
+    "timeframe": "5m",
+    "dry_run": true,
+    "dry_run_wallet": 10000,
+    "cancel_open_orders_on_exit": true,
+    "unfilledtimeout": {
+        "entry": 10,
+        "exit": 30,
+        "exit_timeout_count": 0,
+        "unit": "minutes"
+    },
+    "entry_pricing": {
+        "price_side": "same",
+        "use_order_book": true,
+        "order_book_top": 1,
+        "price_last_balance": 0.0,
+        "check_depth_of_market": {
+            "enabled": false,
+            "bids_to_ask_delta": 1
+        }
+    },
+    "exit_pricing": {
+        "price_side": "other",
+        "use_order_book": true,
+        "order_book_top": 1
+    },
+    "exchange": {
+        "name": "binance",
+        "ccxt_config": {
+            "enableRateLimit": true,
+            "options": {
+                "defaultType": "swap"
+            }
+        },
+        "pair_whitelist": [
+            "BTC/USDT:USDT",
+            "ETH/USDT:USDT",
+            "SOL/USDT:USDT"
+        ],
+        "pair_blacklist": []
+    },
+    "pairlists": [
+        {
+            "method": "StaticPairList"
+        }
+    ],
+    "minimal_roi": {
+        "0": 0.10,
+        "30": 0.05,
+        "60": 0.03,
+        "120": 0.01
+    },
+    "stoploss": -0.03,
+    "trailing_stop": true,
+    "trailing_stop_positive": 0.005,
+    "trailing_stop_positive_offset": 0.015,
+    "trailing_only_offset_is_reached": true,
+    "use_exit_signal": false,
+    "pySFG": {
+        "enabled": true,
+        "indicators": {
+            "ai_supertrend": {
+                "enabled": true,
+                "atr_period": 10,
+                "atr_multiplier": 3.0
+            },
+            "fvg": {
+                "enabled": true,
+                "min_gap_threshold": 0.001
+            },
+            "pd_array": {
+                "enabled": true,
+                "window": 34,
+                "sensitivity": 0.5
+            }
+        }
+    },
+    "bot_name": "haze_backtest",
+    "initial_state": "running",
+    "force_entry_enable": false,
+    "internals": {
+        "process_throttle_secs": 5
+    }
+}

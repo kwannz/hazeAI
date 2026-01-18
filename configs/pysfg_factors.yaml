@@ -1,0 +1,262 @@
+# ==================================================
+# pySFG因子库数据生成配置（生产版）
+# ==================================================
+# 极致性能优化，充分利用M4 Pro Max硬件（8币种并行）
+#
+# 性能目标（8币种：BTC/ETH/SOL/BNB/UNI/PEPE/DOGE/LTC）：
+#   - 耗时：8-12分钟（vs 原始20K批次的15-20分钟）
+#   - CPU利用率：95%+（12核心满载 + 8进程并行）
+#   - 内存峰值：75-80GB（充分利用80GB预算）
+#   - 吞吐量：600-800样本/秒（vs 标准150-200）
+#
+# 核心优化：
+#   - ⚡ 超大批次处理（20K → 70K，3.5倍提升）
+#   - ⚡ 超大队列缓冲（100 → 700，7倍提升）
+#   - ⚡ 12核心限制（避免过载，保持稳定）
+#   - ⚡ 8币种并行（每币种1.5核心）
+#   - ⚡ KNN lookback保守策略（2000/1600/2000，Pine标准）
+#   - ⚡ orjson序列化（15-20%加速）
+#   - ⚡ 激进GC（gc_interval: 1）
+#
+# Author: HazeTrade Team
+# Date: 2026-01-19
+# Version: Production 1.0 (80GB + 12核心)
+# ==================================================
+
+# 币种配置（8个币种，与数据下载配置一致）
+pairs:
+  - 'BTC/USDT:USDT'      # Bitcoin
+  - 'ETH/USDT:USDT'      # Ethereum
+  - 'SOL/USDT:USDT'      # Solana
+  - 'BNB/USDT:USDT'      # Binance Coin
+  - 'UNI/USDT:USDT'      # Uniswap
+  - '1000PEPE/USDT:USDT' # Pepe (1000x contract)
+  - 'DOGE/USDT:USDT'     # Dogecoin
+  - 'LTC/USDT:USDT'      # Litecoin
+
+coin_ids:
+  'BTC/USDT:USDT': 0
+  'ETH/USDT:USDT': 1
+  'SOL/USDT:USDT': 2
+  'BNB/USDT:USDT': 3
+  'UNI/USDT:USDT': 4
+  '1000PEPE/USDT:USDT': 5
+  'DOGE/USDT:USDT': 6
+  'LTC/USDT:USDT': 7
+
+# 时间框架配置
+timeframes:
+  - '1m'
+  - '3m'
+  - '5m'
+  - '15m'
+  - '30m'
+  - '1h'
+  - '2h'
+  - '4h'
+  - '6h'
+  - '12h'
+  - '1d'
+  - '3d'
+
+base_timeframe: '5m'
+
+# ==================================================
+# pySFG因子选择配置
+# ==================================================
+factors:
+  # KNN机器学习类因子（3个）
+  knn_ml:
+    enabled: true
+    indicators:
+      - ai_supertrend
+      - ai_momentum_index
+      - atr2_signals
+    params:
+      ai_supertrend:
+        knn_k: 8
+        atr_period: 10
+        factor: 3.0
+        knn_lookback: 2000  # 📌 Pine标准（脚本层面KNN批量优化，无需降低）
+      ai_momentum_index:
+        knn_k: 5
+        knn_mult: 10.0
+        rsi_period: 14
+        knn_lookback: 1600  # 📌 Pine标准（脚本层面KNN批量优化，无需降低）
+      atr2_signals:
+        knn_k: 8
+        atr_period: 14
+        mlmi_period: 200
+        knn_lookback: 2000  # 📌 Pine标准（脚本层面KNN批量优化，无需降低）
+
+  # ICT市场结构类因子（2个）
+  ict_structure:
+    enabled: true
+    indicators:
+      - market_structure_fvg
+      - pd_array_breaker
+    params:
+      market_structure_fvg:
+        swing_length: 5
+        fvg_auto_threshold: true
+        fvg_threshold: 0.0
+      pd_array_breaker:
+        pd_lookback: 50
+        breaker_threshold: 0.01
+
+  # 传统指标类因子（5个）
+  traditional:
+    enabled: true
+    indicators:
+      - dynamic_macd_ha
+      - linear_regression_zones
+      - volume_algo_profile
+      - pivot_signals
+      - general_parameters
+    params:
+      dynamic_macd_ha:
+        fast_period: 12
+        slow_period: 26
+        signal_period: 9
+      linear_regression_zones:
+        lookback: 100
+        bandwidth: 1.0
+      volume_algo_profile:
+        poc_period: 20
+        value_area_pct: 0.7
+      pivot_signals:
+        pivot_type: 'traditional'
+      general_parameters: {}
+
+# ==================================================
+# 数据处理配置
+# ==================================================
+data:
+  datadir: 'user_data/data/binance'
+
+  quality_control:
+    # 样本级NaN阈值：单个样本中NaN比例超过此阈值将被跳过（5%表示31个特征中最多1.5个NaN）
+    sample_nan_threshold: 0.05
+
+    # 列级NaN阈值：单列中NaN比例超过此阈值将发出警告（10%表示600K样本中最多60K个NaN）
+    per_column_nan_threshold: 0.10
+
+    # 最大连续NaN数：单列中连续NaN序列超过此长度将发出警告（20表示最多20个连续空值）
+    max_consecutive_nan: 20
+
+    # Inf值处理策略：'smart'使用分位数替代，'zero'替换为0，'drop'删除样本
+    inf_handling: 'smart'
+
+    # 标签平衡阈值：标签分布不平衡度超过此阈值将发出警告（0.6表示某类标签占比>60%）
+    label_balance_threshold: 0.6
+
+  date_range:
+    start: null
+    end: null
+
+  max_samples: null
+
+  alignment:
+    method: 'forward_fill'
+    tolerance: '1min'
+
+  normalization:
+    enabled: true
+    method: 'minmax'
+    feature_range: [0, 1]
+    per_coin: true
+
+  labels:
+    direction_threshold: 0.005
+    include_return: true
+
+# ==================================================
+# 性能配置（80GB内存 + 8币种并行 + 12核心）
+# ==================================================
+performance:
+  # 并行进程数（8个币种并行处理，与下载数据配置一致）
+  num_processes: 8  # 每个币种独立进程
+
+  # ⚡ 超大批次处理（充分利用80GB内存）
+  batch_size: 70000
+
+  # 启用Numba JIT加速
+  use_numba: true
+
+  # 激进内存管理
+  memory:
+    gc_enabled: true
+    gc_interval: 1  # 每个时间框架后立即GC
+
+  # 超大队列（充分利用内存缓冲）
+  multiprocess_write:
+    strategy: 'queue'
+    queue_size: 700
+    writer_processes: 1
+
+  # CPU核心配置
+  cpu_cores: 12  # 明确限制为12核心（避免过载）
+
+  # 进度条配置
+  progress_bar:
+    enabled: true
+    backend: 'tqdm'
+    verbose: true
+
+  # 高级优化配置
+  turbo:
+    enabled: true
+    # orjson序列化（15-20%加速）
+    use_orjson: true
+    # 向量化特征构建
+    vectorize_features: true
+    # 激进GC策略
+    aggressive_gc: true
+
+# ==================================================
+# 输出配置
+# ==================================================
+output:
+  jsonl_path: 'data/jsonl/pysfg_training.jsonl'
+  save_intermediate: false
+  intermediate_dir: 'data/intermediate/pysfg'
+  compress: false
+  compress_format: 'gzip'
+
+  validation:
+    enabled: true
+    check_dimensions: true
+    expected_dimensions: 374  # ✅ 2026-01-19修正：12TF × 31维 + 2元数据 = 374（完整pySFG特征空间）
+    check_nan_ratio: true
+    max_nan_ratio: 0.01
+    check_label_distribution: true
+
+# 日志配置
+logging:
+  level: 'INFO'
+  format: '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+  console: true
+  file: true
+  file_path: 'logs/pysfg_generation.log'
+  show_factor_details: false
+
+# 调试配置
+debug:
+  enabled: false
+  debug_samples: 1000
+  debug_pairs:
+    - 'BTC/USDT:USDT'
+  debug_timeframes:
+    - '5m'
+    - '1h'
+    - '1d'
+  save_factor_results: false
+
+# 实验性功能
+experimental:
+  incremental_update: false
+  distributed: false
+  feature_selection:
+    enabled: false
+    method: 'correlation'
+    target_dimensions: 200
